@@ -37,7 +37,7 @@ private const val USB_GET_DESCRIPTOR = 0x06
 private const val USB_DESCRIPTOR_DEVICE = 0x01
 private const val USB_DESCRIPTOR_CONFIGURATION = 0x02
 private const val USB_TIMEOUT_MS = 1500
-private const val APP_VERSION = "0.3.0"
+private const val APP_VERSION = "0.4.0"
 
 data class DescriptorEntry(
     val offset: Int, val length: Int, val type: Int, val name: String, val hex: String
@@ -66,7 +66,8 @@ data class DeviceReport(
     val configurationDescriptorHex: String?,
     val descriptors: List<DescriptorEntry>,
     val warnings: List<String>,
-    val uac: UacDecodeResult
+    val uac: UacDecodeResult,
+    val topology: UacTopologyResult
 ) {
     fun json(): String = JSONObject().apply {
         put("app", "DACscope")
@@ -106,6 +107,36 @@ data class DeviceReport(
                 }
             })
             put("warnings", JSONArray(uac.warnings))
+        })
+        put("audioControlTopology", JSONObject().apply {
+            put("supported", topology.isSupported)
+            put("audioControlInterfaces", JSONArray(topology.audioControlInterfaces))
+            put("entities", JSONArray().apply {
+                topology.entities.forEach { e ->
+                    put(JSONObject().apply {
+                        put("id", e.id)
+                        put("subtype", e.subtype)
+                        put("type", e.typeName)
+                        put("terminalType", e.terminalType ?: JSONObject.NULL)
+                        put("sourceIds", JSONArray(e.sourceIds))
+                        put("channels", e.channels ?: JSONObject.NULL)
+                        put("channelConfig", e.channelConfig ?: JSONObject.NULL)
+                        put("description", e.description ?: JSONObject.NULL)
+                        put("rawControlBitsByChannel", JSONArray(e.rawControlBitsByChannel))
+                        put("controls", JSONArray().apply {
+                            e.controls.forEach { c ->
+                                put(JSONObject().apply {
+                                    put("channel", c.channel)
+                                    put("bit", c.bit)
+                                    put("name", c.name)
+                                    put("advertised", c.advertised)
+                                })
+                            }
+                        })
+                    })
+                }
+            })
+            put("warnings", JSONArray(topology.warnings))
         })
         put("parsedDescriptors", JSONArray().apply {
             descriptors.forEach { d ->
@@ -158,20 +189,33 @@ data class DeviceReport(
             appendLine("Audio format ${index + 1}")
             appendLine("  Interface / alternate: ${f.interfaceNumber} / ${f.alternateSetting}")
             appendLine("  Direction: ${f.direction}")
-            appendLine("  Format type: ${f.formatType}")
             appendLine("  Channels: ${f.channels}")
             appendLine("  Subframe size: ${f.subframeSizeBytes} byte(s)")
             appendLine("  Bit resolution: ${f.bitResolution}-bit")
             if (f.hasContinuousSampleRateRange) {
                 appendLine("  Sample rate range: ${f.sampleRateMinHz}–${f.sampleRateMaxHz} Hz (continuous)")
-            } else {
-                appendLine("  Sample rates: ${f.sampleRatesHz.joinToString(", ")} Hz")
+            } else appendLine("  Sample rates: ${f.sampleRatesHz.joinToString(", ")} Hz")
+        }
+        appendLine()
+        appendLine("AUDIOCONTROL TOPOLOGY")
+        appendLine("UAC 1.0 topology supported: ${topology.isSupported}")
+        appendLine("AudioControl interfaces: ${topology.audioControlInterfaces}")
+        topology.entities.forEach { e ->
+            appendLine("Entity ${e.id}: ${e.typeName}")
+            if (e.terminalType != null) appendLine("  Terminal type: 0x%04X".format(e.terminalType))
+            if (e.sourceIds.isNotEmpty()) appendLine("  Sources: ${e.sourceIds.joinToString()}")
+            if (e.channels != null) appendLine("  Channels: ${e.channels}, channel config: 0x%04X".format(e.channelConfig ?: 0))
+            e.description?.let { appendLine("  $it") }
+            if (e.rawControlBitsByChannel.isNotEmpty()) {
+                e.rawControlBitsByChannel.forEachIndexed { channel, bits ->
+                    appendLine("  Channel $channel control bitmap: 0x%X".format(bits))
+                }
+                e.controls.filter { it.advertised }.forEach {
+                    appendLine("  Advertised control: ${it.name} (channel ${it.channel}, bit ${it.bit})")
+                }
             }
         }
-        if (uac.warnings.isNotEmpty()) {
-            appendLine("UAC DECODER WARNINGS")
-            uac.warnings.forEach { appendLine("- $it") }
-        }
+        topology.warnings.forEach { appendLine("Topology warning: $it") }
         appendLine()
         appendLine("DEVICE DESCRIPTOR")
         appendLine(deviceDescriptorHex ?: "Unavailable")
@@ -194,6 +238,9 @@ data class DeviceReport(
                 ))
             }
         }
+        appendLine()
+        appendLine("UAC DECODER WARNINGS")
+        uac.warnings.forEach { appendLine("- $it") }
         appendLine()
         appendLine("GENERAL WARNINGS")
         warnings.forEach { appendLine("- $it") }
@@ -227,7 +274,7 @@ class MainActivity : ComponentActivity() {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Column {
                                 Text("DACscope", style = MaterialTheme.typography.headlineLarge)
-                                Text("USB Descriptor Inspector · $APP_VERSION",
+                                Text("Advanced DAC Intelligence · $APP_VERSION",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
@@ -272,9 +319,7 @@ class MainActivity : ComponentActivity() {
                                             Text("UAC version: ${r.uac.version ?: "Not detected"}",
                                                 style = MaterialTheme.typography.titleMedium)
                                             Text("bcdADC: ${r.uac.bcdAdc?.let { "0x%04X".format(it) } ?: "Unavailable"}")
-                                            if (r.uac.audioFormats.isEmpty()) {
-                                                Text("Belum ada format Type I PCM yang berhasil didekode.")
-                                            }
+                                            if (r.uac.audioFormats.isEmpty()) Text("Belum ada format Type I PCM yang berhasil didekode.")
                                             r.uac.audioFormats.forEachIndexed { index, f ->
                                                 HorizontalDivider()
                                                 Text("PCM format ${index + 1}", style = MaterialTheme.typography.titleSmall)
@@ -284,8 +329,30 @@ class MainActivity : ComponentActivity() {
                                                     "Sample rate: ${f.sampleRateMinHz}–${f.sampleRateMaxHz} Hz (continuous)"
                                                 else "Sample rate: ${f.sampleRatesHz.joinToString(", ")} Hz")
                                             }
-                                            r.uac.warnings.forEach { Text("⚠ $it", color = MaterialTheme.colorScheme.tertiary,
+                                            r.uac.warnings.forEach { Text("⚠ $it",
+                                                color = MaterialTheme.colorScheme.tertiary,
                                                 style = MaterialTheme.typography.bodySmall) }
+                                        }
+                                    }
+                                }
+                                item { SectionTitle("FEATURE UNIT & CONTROL CAPABILITIES") }
+                                item { TopologySummaryCard(r.topology) }
+                                item { SectionTitle("ENTITY GRAPH / AUDIO ROUTING") }
+                                items(r.topology.entities) { entity ->
+                                    EntityCard(entity, r.topology.entities)
+                                }
+                                item { SectionTitle("TOPOLOGY DIAGNOSTICS") }
+                                item {
+                                    Card {
+                                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(if (r.topology.isSupported) "UAC 1.0 topology parser aktif"
+                                                else "Topology belum dapat dianalisis")
+                                            Text("AudioControl interface: ${r.topology.audioControlInterfaces.joinToString().ifBlank { "Tidak ditemukan" }}")
+                                            if (r.topology.warnings.isEmpty()) Text("Tidak ada warning topology.")
+                                            r.topology.warnings.forEach {
+                                                Text("⚠ $it", color = MaterialTheme.colorScheme.tertiary,
+                                                    style = MaterialTheme.typography.bodySmall)
+                                            }
                                         }
                                     }
                                 }
@@ -423,6 +490,7 @@ class MainActivity : ComponentActivity() {
 
                 val parsed = parseDescriptors(configBytes)
                 val uacResult = UacDecoder.decode(configBytes)
+                val topologyResult = UacTopologyAnalyzer.analyze(configBytes)
                 val warnings = mutableListOf<String>()
                 if (deviceBytes == null) warnings.add("Device descriptor tidak berhasil dibaca.")
                 if (configBytes == null) warnings.add("Configuration descriptor tidak berhasil dibaca.")
@@ -441,7 +509,8 @@ class MainActivity : ComponentActivity() {
                     configurationDescriptorHex = configBytes?.toHex(),
                     descriptors = parsed,
                     warnings = warnings,
-                    uac = uacResult
+                    uac = uacResult,
+                    topology = topologyResult
                 )
                 runOnUiThread { report = result; scanning = false; status = "Pemindaian selesai." }
             } catch (e: Exception) {
@@ -489,13 +558,74 @@ class MainActivity : ComponentActivity() {
         return result
     }
 
-    private fun ByteArray.toHex(): String = joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+    private fun ByteArray.toHex(): String =
+        joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
 
     private fun writeFile(uri: Uri, content: String) {
         try {
             contentResolver.openOutputStream(uri)?.use { it.write(content.toByteArray(Charsets.UTF_8)) }
         } catch (e: Exception) {
             error = "Gagal menyimpan file: ${e.message}"
+        }
+    }
+}
+
+@Composable
+private fun TopologySummaryCard(topology: UacTopologyResult) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(if (topology.isSupported) "UAC 1.0 topology analysis" else "Topology not decoded",
+                style = MaterialTheme.typography.titleMedium)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Entities: ${topology.entities.size}")
+                Text("Feature Units: ${topology.featureUnits.size}")
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Input Terminals: ${topology.inputTerminals.size}")
+                Text("Output Terminals: ${topology.outputTerminals.size}")
+            }
+            Text("AudioControl interfaces: ${topology.audioControlInterfaces.joinToString().ifBlank { "None" }}")
+            if (topology.featureUnits.isEmpty()) {
+                Text("Tidak ada Feature Unit yang terdeteksi.")
+            } else {
+                topology.featureUnits.forEach { unit ->
+                    Text("Feature Unit ID ${unit.id} · source ${unit.sourceIds.firstOrNull() ?: "?"}")
+                    val advertised = unit.controls.filter { it.advertised }
+                    if (advertised.isEmpty()) Text("  Tidak ada kontrol yang diiklankan.")
+                    else advertised.groupBy { it.channel }.forEach { (channel, controls) ->
+                        Text("  Channel $channel: ${controls.joinToString { it.name }}",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EntityCard(entity: UacEntity, allEntities: List<UacEntity>) {
+    val incoming = allEntities.filter { entity.id in it.sourceIds }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("${entity.typeName} · Entity ID ${entity.id}",
+                style = MaterialTheme.typography.titleMedium)
+            entity.terminalType?.let { Text("Terminal type: 0x%04X".format(it)) }
+            if (entity.channels != null) {
+                Text("Channels: ${entity.channels} · Channel config: 0x%04X".format(entity.channelConfig ?: 0))
+            }
+            if (entity.sourceIds.isNotEmpty()) Text("Receives from: ${entity.sourceIds.joinToString()}")
+            if (incoming.isNotEmpty()) Text("Feeds entity: ${incoming.joinToString { "${it.id} (${it.typeName})" }}")
+            entity.description?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            if (entity.rawControlBitsByChannel.isNotEmpty()) {
+                entity.rawControlBitsByChannel.forEachIndexed { channel, bits ->
+                    Text("Channel $channel bitmap: 0x%X".format(bits),
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                entity.controls.filter { it.advertised }.forEach {
+                    Text("• ${it.name} advertised on channel ${it.channel}",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            }
         }
     }
 }
