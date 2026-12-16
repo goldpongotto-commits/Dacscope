@@ -1,9 +1,8 @@
-
 name: Build APK
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, develop-0.3.0]
   pull_request:
   workflow_dispatch:
 
